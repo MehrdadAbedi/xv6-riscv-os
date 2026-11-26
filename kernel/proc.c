@@ -4,6 +4,7 @@
 #include "riscv.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "pinfo.h"
 #include "defs.h"
 
 struct cpu cpus[NCPU];
@@ -700,4 +701,43 @@ procdump(void)
     printk("%d %s %s", p->pid, state, p->name);
     printk("\n");
   }
+}
+
+int
+getprocs(uint64 uaddr, int max)
+{
+  struct pinfo kprocs[NPROC];
+  struct proc *p;
+  int count = 0;
+
+  if (max <= 0)
+    return -1;
+
+  if (max > NPROC)
+    max = NPROC;
+
+  for (p = proc; p < &proc[NPROC] && count < max; p++) {
+    acquire(&wait_lock);
+    acquire(&p->lock);
+
+    if (p->state != UNUSED) {
+      kprocs[count].pid = p->pid;
+      kprocs[count].ppid = (p->parent) ? p->parent->pid : 0;
+      kprocs[count].state = p->state;
+      kprocs[count].sz = p->sz;
+      safestrcpy(kprocs[count].name, p->name, sizeof(kprocs[count].name));
+      count++;
+    }
+
+    release(&p->lock);
+    release(&wait_lock);
+  }
+
+  if (count > 0) {
+    struct proc *cur = myproc();
+    if (copyout(cur->pagetable, cur->sz, uaddr, (char *)kprocs, count * sizeof(struct pinfo)) < 0)
+      return -1;
+  }
+
+  return count;
 }
