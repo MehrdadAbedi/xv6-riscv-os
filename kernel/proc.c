@@ -125,6 +125,12 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->queue = (p->pid <= 2) ? 1 : 3;
+  p->queue_enter_time = ticks;
+  p->wait_time = 0;
+  p->burst_time = 2;
+  p->confidence = 50;
+  p->quantum_ticks = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -227,6 +233,8 @@ userinit(void)
   p->cwd = namei("/");
 
   p->state = RUNNABLE;
+  p->wait_time = 0;
+  p->queue_enter_time = ticks;
 
   release(&p->lock);
 }
@@ -426,6 +434,144 @@ kwait(uint64 addr)
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
+#ifdef SCHEDULER_MLFQ
+static uint64 lcg_seed = 123456789ULL;
+static int rr_idx = 0;
+
+static int
+mlfq_rand(void)
+{
+  lcg_seed = (1103515245ULL * lcg_seed + 12345ULL) % 2147483648ULL;
+  return (int)((lcg_seed >> 16) & 0x7fffffff);
+}
+
+struct q2_entry {
+  int idx;
+  int burst;
+  int conf;
+};
+
+void
+scheduler(void)
+{
+  struct proc *p;
+  struct cpu *c = mycpu();
+
+  c->proc = 0;
+  for(;;){
+    intr_on();
+    intr_off();
+
+    int found = 0;
+
+    int start = rr_idx;
+    for(int i = 0; i < NPROC; i++){
+      int idx = (start + i) % NPROC;
+      p = &proc[idx];
+      acquire(&p->lock);
+      if(p->state == RUNNABLE && p->queue == 1){
+        rr_idx = (idx + 1) % NPROC;
+        p->wait_time = 0;
+        p->quantum_ticks = 0;
+        p->state = RUNNING;
+        c->proc = p;
+        swtch(&c->context, &p->context);
+        c->proc = 0;
+        found = 1;
+        release(&p->lock);
+        break;
+      }
+      release(&p->lock);
+    }
+    if(found)
+      continue;
+
+    struct q2_entry q2[NPROC];
+    int q2_cnt = 0;
+
+    for(int i = 0; i < NPROC; i++){
+      p = &proc[i];
+      acquire(&p->lock);
+      if(p->state == RUNNABLE && p->queue == 2){
+        q2[q2_cnt].idx = i;
+        q2[q2_cnt].burst = p->burst_time;
+        q2[q2_cnt].conf = p->confidence;
+        q2_cnt++;
+      }
+      release(&p->lock);
+    }
+
+    if(q2_cnt > 0){
+      for(int i = 0; i < q2_cnt - 1; i++){
+        for(int j = i + 1; j < q2_cnt; j++){
+          if(q2[j].burst < q2[i].burst){
+            struct q2_entry tmp = q2[i];
+            q2[i] = q2[j];
+            q2[j] = tmp;
+          }
+        }
+      }
+
+      for(int i = 0; i < q2_cnt; i++){
+        int r = mlfq_rand() % 100;
+        if(r <= q2[i].conf || i == q2_cnt - 1){
+          p = &proc[q2[i].idx];
+          acquire(&p->lock);
+          if(p->state == RUNNABLE && p->queue == 2){
+            p->wait_time = 0;
+            p->quantum_ticks = 0;
+            p->state = RUNNING;
+            c->proc = p;
+            swtch(&c->context, &p->context);
+            c->proc = 0;
+            found = 1;
+            release(&p->lock);
+            break;
+          }
+          release(&p->lock);
+        }
+      }
+      if(found)
+        continue;
+    }
+
+    int best_idx = -1;
+    uint best_enter = 0;
+    for(int i = 0; i < NPROC; i++){
+      p = &proc[i];
+      acquire(&p->lock);
+      if(p->state == RUNNABLE && p->queue == 3){
+        if(best_idx == -1 || p->queue_enter_time < best_enter){
+          best_idx = i;
+          best_enter = p->queue_enter_time;
+        }
+      }
+      release(&p->lock);
+    }
+
+    if(best_idx != -1){
+      p = &proc[best_idx];
+      acquire(&p->lock);
+      if(p->state == RUNNABLE && p->queue == 3){
+        p->wait_time = 0;
+        p->quantum_ticks = 0;
+        p->state = RUNNING;
+        c->proc = p;
+        swtch(&c->context, &p->context);
+        c->proc = 0;
+        found = 1;
+      }
+      release(&p->lock);
+      if(found)
+        continue;
+    }
+
+    if(found == 0){
+      asm volatile("wfi");
+    }
+  }
+}
+#else
 void
 scheduler(void)
 {
@@ -477,6 +623,8 @@ scheduler(void)
 // be proc->intena and proc->noff, but that would
 // break in the few places where a lock is held but
 // there's no process.
+#endif
+
 void
 sched(void)
 {
@@ -504,6 +652,8 @@ yield(void)
   struct proc *p = myproc();
   acquire(&p->lock);
   p->state = RUNNABLE;
+  p->wait_time = 0;
+  p->queue_enter_time = ticks;
   sched();
   release(&p->lock);
 }
@@ -589,6 +739,8 @@ wakeup(void *chan)
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
+  p->wait_time = 0;
+  p->queue_enter_time = ticks;
       }
     }
     release(&p->lock);
@@ -613,6 +765,8 @@ kkill(int pid)
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         p->state = RUNNABLE;
+  p->wait_time = 0;
+  p->queue_enter_time = ticks;
       }
       release(&p->lock);
       return 0;
@@ -706,7 +860,7 @@ procdump(void)
 int
 getprocs(uint64 uaddr, int max)
 {
-  struct pinfo kprocs[NPROC];
+  struct pinfo *kprocs;
   struct proc *p;
   int count = 0;
 
@@ -715,6 +869,10 @@ getprocs(uint64 uaddr, int max)
 
   if (max > NPROC)
     max = NPROC;
+
+  kprocs = (struct pinfo *)kalloc();
+  if (kprocs == 0)
+    return -1;
 
   for (p = proc; p < &proc[NPROC] && count < max; p++) {
     acquire(&wait_lock);
@@ -726,6 +884,10 @@ getprocs(uint64 uaddr, int max)
       kprocs[count].state = p->state;
       kprocs[count].sz = p->sz;
       safestrcpy(kprocs[count].name, p->name, sizeof(kprocs[count].name));
+      kprocs[count].queue = p->queue;
+      kprocs[count].wait_time = p->wait_time;
+      kprocs[count].burst_time = p->burst_time;
+      kprocs[count].confidence = p->confidence;
       count++;
     }
 
@@ -735,9 +897,63 @@ getprocs(uint64 uaddr, int max)
 
   if (count > 0) {
     struct proc *cur = myproc();
-    if (copyout(cur->pagetable, cur->sz, uaddr, (char *)kprocs, count * sizeof(struct pinfo)) < 0)
+    if (copyout(cur->pagetable, cur->sz, uaddr, (char *)kprocs, count * sizeof(struct pinfo)) < 0) {
+      kfree(kprocs);
       return -1;
+    }
   }
 
+  kfree(kprocs);
   return count;
+}
+
+void
+mlfq_tick(uint current_ticks)
+{
+  struct proc *p;
+  for(p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    if(p->state == RUNNABLE){
+      p->wait_time++;
+      if(p->queue == 3 && p->wait_time >= AGING_THRESHOLD){
+        p->queue = 2;
+        p->wait_time = 0;
+        p->queue_enter_time = current_ticks;
+      } else if(p->queue == 2 && p->wait_time >= AGING_THRESHOLD){
+        p->queue = 1;
+        p->wait_time = 0;
+        p->queue_enter_time = current_ticks;
+      }
+    }
+    release(&p->lock);
+  }
+}
+
+int
+setburst(int pid, int burst, int conf)
+{
+  struct proc *p;
+  if(burst <= 0 || conf < 0 || conf > 100)
+    return -1;
+
+  if(pid <= 0){
+    p = myproc();
+    acquire(&p->lock);
+    p->burst_time = burst;
+    p->confidence = conf;
+    release(&p->lock);
+    return 0;
+  }
+
+  for(p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    if(p->state != UNUSED && p->pid == pid){
+      p->burst_time = burst;
+      p->confidence = conf;
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
 }

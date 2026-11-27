@@ -80,6 +80,8 @@ void            printkinit(void);
 
 // proc.c
 int             getprocs(uint64, int);
+int             setburst(int, int, int);
+void            mlfq_tick(uint);
 int             cpuid(void);
 void            kexit(int);
 int             kfork(void);

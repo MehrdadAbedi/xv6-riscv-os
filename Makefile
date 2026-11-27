@@ -1,3 +1,4 @@
+SCHEDULER ?= RR
 K=kernel
 U=user
 
@@ -63,7 +64,7 @@ OBJDUMP = $(TOOLPREFIX)objdump
 # Deterministic builds.
 DETFLAGS = -ffile-prefix-map=$(CURDIR)=.
 
-CFLAGS = -Wall -Werror -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
+CFLAGS = -DSCHEDULER_$(SCHEDULER) -Wall -Werror -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 CFLAGS += $(DETFLAGS)
 CFLAGS += -march=rv64gc
 CFLAGS += -std=gnu99
@@ -149,6 +150,7 @@ UPROGS=\
 	$U/_zombie\
 	$U/_ps\
 	$U/_getprocstest\
+	$U/_mlfqtest\
 	$U/_logstress\
 	$U/_forphan\
 	$U/_dorphan\

@@ -26,6 +26,7 @@ char *sys_sbrk(int, int);
 int pause(int);
 int uptime(void);
 int getprocs(struct pinfo *buf, int max);
+int setburst(int pid, int burst_time, int confidence);
 int sync(void);
 
 // ulib.c

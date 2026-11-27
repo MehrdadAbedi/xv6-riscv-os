@@ -1,3 +1,6 @@
+#define RR_QUANTUM 5
+#define AGING_THRESHOLD 800
+
 // Saved registers for kernel context switches.
 struct context {
   uint64 ra;
@@ -101,4 +104,10 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  int queue;
+  uint queue_enter_time;
+  int wait_time;
+  int burst_time;
+  int confidence;
+  int quantum_ticks;
 };
