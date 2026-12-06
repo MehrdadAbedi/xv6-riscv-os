@@ -847,8 +847,12 @@ kkill(int pid)
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         p->state = RUNNABLE;
-  p->wait_time = 0;
-  p->queue_enter_time = ticks;
+        #ifdef SCHEDULER_CFS
+        if (p->vruntime < cfs_min_vruntime)
+          p->vruntime = cfs_min_vruntime;
+        #endif
+        p->wait_time = 0;
+        p->queue_enter_time = ticks;
       }
       release(&p->lock);
       return 0;

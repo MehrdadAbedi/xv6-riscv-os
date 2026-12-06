@@ -157,6 +157,7 @@ UPROGS=\
 	$U/_sync\
 	$U/_nicetest\
 	$U/_cfstest\
+	$U/_getprocstest\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)
