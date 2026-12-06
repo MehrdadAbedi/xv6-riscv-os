@@ -11,6 +11,9 @@ struct pinfo {
   int wait_time;
   int burst_time;
   int confidence;
+  int nice;
+  int weight;
+  uint64 vruntime;
 };
 
 #endif

@@ -1,5 +1,8 @@
 #define RR_QUANTUM 5
 #define AGING_THRESHOLD 800
+#define CFS_PERIOD 12     // L, in ticks
+#define CFS_MIN_GRAN 2      // minimum slice, in ticks
+#define CFS_SCALE 1000   // fixed-point factor for vruntime
 
 // Saved registers for kernel context switches.
 struct context {
@@ -110,4 +113,8 @@ struct proc {
   int burst_time;
   int confidence;
   int quantum_ticks;
+  int nice;
+  int weight;
+  uint64 vruntime;
+  int slice;
 };

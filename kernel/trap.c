@@ -83,24 +83,29 @@ usertrap(void)
 
   // give up the CPU if this is a timer interrupt.
   if (which_dev == 2)
-#ifdef SCHEDULER_MLFQ
-    {
-      struct proc *mp = myproc();
-      if(mp != 0 && mp->state == RUNNING) {
-        if(mp->queue == 1) {
-          mp->quantum_ticks++;
-          if(mp->quantum_ticks >= RR_QUANTUM) {
-            mp->quantum_ticks = 0;
+    #ifdef SCHEDULER_MLFQ
+      {
+        struct proc *mp = myproc();
+        if(mp != 0 && mp->state == RUNNING) {
+          if(mp->queue == 1) {
+            mp->quantum_ticks++;
+            if(mp->quantum_ticks >= RR_QUANTUM) {
+              mp->quantum_ticks = 0;
+              yield();
+            }
+          } else if(mp->queue == 2) {
             yield();
           }
-        } else if(mp->queue == 2) {
-          yield();
         }
       }
-    }
-#else
-    yield();
-#endif
+    #elif defined(SCHEDULER_CFS)
+      {
+        if (cfs_tick_account(p))
+          yield();
+      }
+    #else
+      yield();
+    #endif
 
   prepare_return();
 
@@ -172,24 +177,29 @@ kerneltrap()
 
   // give up the CPU if this is a timer interrupt.
   if (which_dev == 2 && myproc() != 0)
-#ifdef SCHEDULER_MLFQ
-    {
-      struct proc *mp = myproc();
-      if(mp != 0 && mp->state == RUNNING) {
-        if(mp->queue == 1) {
-          mp->quantum_ticks++;
-          if(mp->quantum_ticks >= RR_QUANTUM) {
-            mp->quantum_ticks = 0;
-            yield();
+    #ifdef SCHEDULER_MLFQ
+        {
+          struct proc *mp = myproc();
+          if(mp != 0 && mp->state == RUNNING) {
+            if(mp->queue == 1) {
+              mp->quantum_ticks++;
+              if(mp->quantum_ticks >= RR_QUANTUM) {
+                mp->quantum_ticks = 0;
+                yield();
+              }
+            } else if(mp->queue == 2) {
+              yield();
+            }
           }
-        } else if(mp->queue == 2) {
-          yield();
         }
-      }
+    #elif defined(SCHEDULER_CFS)
+    {
+      if (cfs_tick_account(myproc()))
+        yield();
     }
-#else
-    yield();
-#endif
+    #else
+        yield();
+    #endif
 
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.
@@ -205,9 +215,12 @@ clockintr()
     ticks++;
     wakeup(&ticks);
     release(&tickslock);
-#ifdef SCHEDULER_MLFQ
-    mlfq_tick(ticks);
-#endif
+    #ifdef SCHEDULER_MLFQ
+        mlfq_tick(ticks);
+    #endif
+    #ifdef SCHEDULER_CFS
+        cfs_update_min();
+    #endif
   }
 
   // ask for the next timer interrupt. this also clears

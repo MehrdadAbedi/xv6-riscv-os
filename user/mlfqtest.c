@@ -2,6 +2,8 @@
 #include "kernel/stat.h"
 #include "user/user.h"
 
+static struct pinfo buf[64];
+
 void
 run_ps(void)
 {
@@ -17,7 +19,6 @@ run_ps(void)
 int
 get_my_queue(void)
 {
-  struct pinfo buf[64];
   int me = getpid();
   int n = getprocs(buf, 64);
   for (int i = 0; i < n; i++) {

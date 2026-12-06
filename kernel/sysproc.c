@@ -135,3 +135,12 @@ sys_setburst(void)
   argint(2, &conf);
   return setburst(pid, burst, conf);
 }
+
+uint64
+sys_setnice(void)
+{
+  int pid; int nice;
+  argint(0, &pid);
+  argint(1, &nice);
+  return setnice(pid, nice);
+}

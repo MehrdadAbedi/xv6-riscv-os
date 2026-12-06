@@ -16,6 +16,18 @@ struct proc *initproc;
 int nextpid = 1;
 struct spinlock pid_lock;
 
+static const int nice_to_weight[40] = {
+ 88761, 71755, 56483, 46273, 36291,
+ 29154, 23254, 18705, 14949, 11916,
+ 9548,  7620,  6100,  4904,  3906,
+ 3121,  2501,  1991,  1586,  1277,
+ 1024,   820,   655,   526,   423,
+ 335,   272,   215,   172,   137,
+ 110,    87,    70,    56,    45,
+ 36,    29,    23,    18,    15,
+};
+
+
 extern void forkret(void);
 static void freeproc(struct proc *p);
 
@@ -103,6 +115,7 @@ allocpid()
   return pid;
 }
 
+uint64 cfs_min_vruntime = 0;
 // Look in the process table for an UNUSED proc.
 // If found, initialize state required to run in the kernel,
 // and return with p->lock held.
@@ -131,6 +144,10 @@ found:
   p->burst_time = 2;
   p->confidence = 50;
   p->quantum_ticks = 0;
+  p->nice = 0;
+  p->weight = 1024;
+  p->vruntime = cfs_min_vruntime;
+  p->slice = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -571,7 +588,68 @@ scheduler(void)
     }
   }
 }
+#elif defined(SCHEDULER_CFS)
+void
+scheduler(void)
+{
+  struct proc *p;
+  struct cpu *c = mycpu();
+
+  c->proc = 0;
+  for (;;) {
+    intr_on();
+    intr_off();
+
+    int found = 0;
+    int best_idx = -1;
+    uint64 best_vr = 0;
+    int best_pid = 0;
+    uint64 total_w = 0;
+
+    // pass 1: lowest vruntime among RUNNABLE (ties: lower pid),
+    // and total weight of RUNNABLE + RUNNING processes
+    for (int i = 0; i < NPROC; i++) {
+      p = &proc[i];
+      acquire(&p->lock);
+      if (p->state == RUNNABLE || p->state == RUNNING)
+        total_w += p->weight;
+      if (p->state == RUNNABLE) {
+        if (best_idx == -1 || p->vruntime < best_vr ||
+            (p->vruntime == best_vr && p->pid < best_pid)) {
+          best_idx = i;
+          best_vr = p->vruntime;
+          best_pid = p->pid;
+        }
+      }
+      release(&p->lock);
+    }
+
+    // pass 2: re-check under the lock (another CPU may have taken it)
+    if (best_idx != -1) {
+      p = &proc[best_idx];
+      acquire(&p->lock);
+      if (p->state == RUNNABLE) {
+        int slice = (int)((uint64)CFS_PERIOD * p->weight / total_w);
+        if (slice < CFS_MIN_GRAN)
+          slice = CFS_MIN_GRAN;
+        p->slice = slice;
+        p->quantum_ticks = 0;
+        p->state = RUNNING;
+        c->proc = p;
+        swtch(&c->context, &p->context);
+        mycpu()->intena = 0;
+        c->proc = 0;
+        found = 1;
+      }
+      release(&p->lock);
+    }
+
+    if (found == 0)
+      asm volatile("wfi");
+  }
+}
 #else
+
 void
 scheduler(void)
 {
@@ -739,8 +817,12 @@ wakeup(void *chan)
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
-  p->wait_time = 0;
-  p->queue_enter_time = ticks;
+        #ifdef SCHEDULER_CFS
+        if (p->vruntime < cfs_min_vruntime)
+          p->vruntime = cfs_min_vruntime;
+        #endif
+        p->wait_time = 0;
+        p->queue_enter_time = ticks;
       }
     }
     release(&p->lock);
@@ -853,6 +935,9 @@ procdump(void)
     else
       state = "???";
     printk("%d %s %s", p->pid, state, p->name);
+    #ifdef SCHEDULER_CFS
+    printk(" nice=%d vruntime=%ld", p->nice, p->vruntime);
+    #endif
     printk("\n");
   }
 }
@@ -860,50 +945,48 @@ procdump(void)
 int
 getprocs(uint64 uaddr, int max)
 {
-  struct pinfo *kprocs;
   struct proc *p;
+  struct proc *cur = myproc();
+  struct pinfo info;
   int count = 0;
 
   if (max <= 0)
     return -1;
-
   if (max > NPROC)
     max = NPROC;
-
-  kprocs = (struct pinfo *)kalloc();
-  if (kprocs == 0)
-    return -1;
 
   for (p = proc; p < &proc[NPROC] && count < max; p++) {
     acquire(&wait_lock);
     acquire(&p->lock);
 
-    if (p->state != UNUSED) {
-      kprocs[count].pid = p->pid;
-      kprocs[count].ppid = (p->parent) ? p->parent->pid : 0;
-      kprocs[count].state = p->state;
-      kprocs[count].sz = p->sz;
-      safestrcpy(kprocs[count].name, p->name, sizeof(kprocs[count].name));
-      kprocs[count].queue = p->queue;
-      kprocs[count].wait_time = p->wait_time;
-      kprocs[count].burst_time = p->burst_time;
-      kprocs[count].confidence = p->confidence;
-      count++;
+    if (p->state == UNUSED) {
+      release(&p->lock);
+      release(&wait_lock);
+      continue;
     }
+
+    info.pid        = p->pid;
+    info.ppid       = (p->parent) ? p->parent->pid : 0;
+    info.state      = p->state;
+    info.sz         = p->sz;
+    safestrcpy(info.name, p->name, sizeof(info.name));
+    info.queue      = p->queue;
+    info.wait_time  = p->wait_time;
+    info.burst_time = p->burst_time;
+    info.confidence = p->confidence;
+    info.nice = p->nice;
+    info.weight = p->weight;
+    info.vruntime = p->vruntime;
 
     release(&p->lock);
     release(&wait_lock);
-  }
 
-  if (count > 0) {
-    struct proc *cur = myproc();
-    if (copyout(cur->pagetable, cur->sz, uaddr, (char *)kprocs, count * sizeof(struct pinfo)) < 0) {
-      kfree(kprocs);
+    if (copyout(cur->pagetable, cur->sz,
+                uaddr + count * sizeof(struct pinfo),
+                (char *)&info, sizeof(info)) < 0)
       return -1;
-    }
+    count++;
   }
-
-  kfree(kprocs);
   return count;
 }
 
@@ -956,4 +1039,75 @@ setburst(int pid, int burst, int conf)
     release(&p->lock);
   }
   return -1;
+}
+
+int
+setnice(int pid, int nice)
+{
+  struct proc *p;
+
+  if (nice < -20 || nice > 19 || pid < 0)
+    return -1;
+
+  if (pid == 0) {
+    p = myproc();
+    acquire(&p->lock);
+    p->nice = nice;
+    p->weight = nice_to_weight[nice + 20];
+    release(&p->lock);
+    return 0;
+  }
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->pid == pid) {
+      p->nice = nice;
+      p->weight = nice_to_weight[nice + 20];
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+
+  return -1;    
+}
+
+// Called from the timer interrupt on the CPU running p.
+// Returns 1 if p should yield (its slice is used up).
+int
+cfs_tick_account(struct proc *p)
+{
+  int need = 0;
+
+  acquire(&p->lock);
+  if (p->state == RUNNING) {
+    p->vruntime += ((uint64)1024 * CFS_SCALE) / p->weight;
+    p->quantum_ticks++;
+    if (p->quantum_ticks >= p->slice)
+      need = 1;
+  }
+  release(&p->lock);
+  return need;
+}
+
+// Called once per tick (CPU 0): move the global minimum forward.
+void
+cfs_update_min(void)
+{
+  struct proc *p;
+  uint64 m = 0;
+  int found = 0;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE || p->state == RUNNING) {
+      if (!found || p->vruntime < m) {
+        m = p->vruntime;
+        found = 1;
+      }
+    }
+    release(&p->lock);
+  }
+  if (found && m > cfs_min_vruntime)
+    cfs_min_vruntime = m;
 }
